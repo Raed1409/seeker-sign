@@ -10,7 +10,8 @@
   h1{font-size:18px;margin:0 0 6px}
   .summary{font-size:16px;font-weight:600;margin:16px 0}
   .muted{color:#8b93a7;font-size:13px}
-  button{width:100%;padding:14px;border:0;border-radius:12px;background:#14f195;color:#0d0f14;font-size:17px;font-weight:700;margin-top:14px}
+  button{width:100%;padding:14px;border:0;border-radius:12px;background:#14f195;color:#0d0f14;font-size:17px;font-weight:700;margin-top:12px}
+  #btnConnect{background:#9fb7ff}
   button:disabled{opacity:.5}
   .status{margin-top:14px;font-size:14px;line-height:1.6;word-break:break-all}
   .ok{color:#14f195}.err{color:#ff6b6b}
@@ -22,7 +23,8 @@
   <h1 id="label">جاري التجهيز…</h1>
   <div class="muted">المحفظة: <span id="wallet" dir="ltr"></span></div>
   <div class="summary" id="summary">—</div>
-  <button id="btn" disabled>✍️ وقّع بـ Seed Vault Wallet</button>
+  <button id="btnConnect" disabled>1️⃣ اتصل بالمحفظة</button>
+  <button id="btn" disabled>2️⃣ ✍️ وقّع</button>
   <div class="status" id="status"></div>
   <p class="muted">راجع التفاصيل في نافذة المحفظة قبل الموافقة. البوت لا يملك مفتاحك.</p>
 </div>
@@ -51,20 +53,20 @@ const setStatus = (msg, cls = "") => { $("status").className = "status " + cls; 
 const b64ToBytes = (b64) => Uint8Array.from(atob(b64), c => c.charCodeAt(0));
 const bytesToB64 = (bytes) => { let s = ""; bytes.forEach(b => s += String.fromCharCode(b)); return btoa(s); };
 
-let items = [], expectedWallet = null;
+let items = [], expectedWallet = null, builtAt = 0, wallet = null, account = null;
+const MAX_AGE = 40000;  // quotes go stale; rebuild if older than 40s
 
 async function loadTx() {
-  setStatus("جاري جلب الأسعار وتجهيز المعاملات… (قد تاخذ ثواني)");
+  setStatus("جاري جلب الأسعار وتجهيز المعاملات… (قد تاخذ حتى 20 ثانية)");
   const r = await fetch(`${API}/api/tx/${rid}`);
   const data = await r.json();
   if (!r.ok) { setStatus(data.error || "خطأ", "err"); $("label").textContent = "تعذّر التجهيز"; return false; }
-  items = data.items; expectedWallet = data.wallet;
+  items = data.items; expectedWallet = data.wallet; builtAt = Date.now();
   $("label").textContent = items.length === 1 ? items[0].label : `دفعة من ${items.length} عمليات`;
   $("summary").innerHTML = items.map((it, i) =>
-    `<div style="margin:6px 0"><span class="muted">${i + 1}. ${it.label}</span><br>${it.summary}</div>`).join("");
+    `<div style="margin:6px 0"><span class="muted">${i + 1}. ${it.label}</span><br><span dir="ltr">${it.summary}</span></div>`).join("");
   $("wallet").textContent = data.wallet.slice(0, 4) + "…" + data.wallet.slice(-4);
-  $("btn").textContent = items.length === 1 ? "✍️ وقّع بـ Seed Vault Wallet" : `✍️ وقّع الـ ${items.length} مرة وحدة`;
-  setStatus("جاهز. اضغط الزر ووافق مرة وحدة من المحفظة.");
+  $("btn").textContent = `2️⃣ ✍️ وقّع الـ ${items.length}`;
   return true;
 }
 
@@ -73,21 +75,41 @@ function pickWallet() {
   return all.find(w => /mobile wallet adapter/i.test(w.name)) || all[0];
 }
 
+// Step 1: open the wallet straight from the tap (Chrome only allows this right after a tap)
+async function connect() {
+  $("btnConnect").disabled = true;
+  try {
+    wallet = pickWallet();
+    if (!wallet) throw new Error("ما لقيت محفظة. افتح الرابط في Chrome على جوال Seeker.");
+    const { accounts } = await wallet.features["standard:connect"].connect();
+    account = accounts.find(a => a.address === expectedWallet);
+    if (!account) throw new Error("المحفظة المتصلة غير المحفظة المسجّلة في البوت: " + (accounts[0]?.address || "?"));
+    $("btnConnect").textContent = "✅ متصل";
+    if (Date.now() - builtAt > MAX_AGE) {
+      setStatus("جاري تحديث الأسعار…");
+      if (!(await loadTx())) return;
+    }
+    setStatus("راجع العمليات فوق، وبعدها اضغط زر التوقيع.");
+    $("btn").disabled = false;
+  } catch (e) {
+    setStatus("❌ " + (e.message || e), "err");
+    $("btnConnect").disabled = false;
+  }
+}
+
+// Step 2: sign immediately on tap; only rebuild (and ask for another tap) if quotes are stale
 async function sign() {
   $("btn").disabled = true;
   try {
-    // quotes expire fast, so rebuild right before signing
-    if (!(await loadTx())) return;
-    const wallet = pickWallet();
-    if (!wallet) throw new Error("ما لقيت محفظة. افتح الرابط في Chrome على جوال Seeker.");
-    const { accounts } = await wallet.features["standard:connect"].connect();
-    const account = accounts.find(a => a.address === expectedWallet);
-    if (!account) throw new Error("المحفظة المتصلة غير المحفظة المسجّلة في البوت: " + (accounts[0]?.address || "?"));
+    if (Date.now() - builtAt > MAX_AGE) {
+      if (await loadTx()) setStatus("تحدّثت الأسعار. راجعها واضغط وقّع مرة ثانية.");
+      $("btn").disabled = false;
+      return;
+    }
     setStatus("بانتظار موافقتك في المحفظة…");
-    // one request with all transactions = one approval in the wallet
     const outs = await wallet.features["solana:signTransaction"].signTransaction(
       ...items.map(it => ({ account, transaction: b64ToBytes(it.tx), chain: "solana:mainnet" })));
-    setStatus("تم التوقيع، جاري الإرسال للشبكة واحدة واحدة…");
+    setStatus("تم التوقيع، جاري الإرسال للشبكة واحدة واحدة… لا تسكّر الصفحة.");
     const r = await fetch(`${API}/api/submit/${rid}`, {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ signed: outs.map(o => bytesToB64(o.signedTransaction)) }),
@@ -97,7 +119,7 @@ async function sign() {
     const ok = res.results.filter(x => x.ok).length;
     setStatus(`${ok}/${res.results.length} نجحت<br>` + res.results.map((x, i) => x.ok
       ? `✅ ${i + 1}. <a href="${x.link}" target="_blank">Solscan</a>`
-      : `❌ ${i + 1}. ${x.error}`).join("<br>") + "<br>التفاصيل وصلتك في تليقرام.", ok === res.results.length ? "ok" : "err");
+      : `❌ ${i + 1}. ${x.error}`).join("<br>") + "<br>ارجع لتليقرام، الجولة الجاية وصلتك.", ok === res.results.length ? "ok" : "err");
     $("btn").textContent = "تم ✅";
   } catch (e) {
     setStatus("❌ " + (e.message || e), "err");
@@ -105,8 +127,11 @@ async function sign() {
   }
 }
 
+$("btnConnect").addEventListener("click", connect);
 $("btn").addEventListener("click", sign);
-loadTx().then(ok => { $("btn").disabled = !ok; });
+loadTx().then(ok => {
+  if (ok) { setStatus("جاهز. اضغط 1️⃣ عشان تتصل بالمحفظة."); $("btnConnect").disabled = false; }
+});
 </script>
 </body>
 </html>
